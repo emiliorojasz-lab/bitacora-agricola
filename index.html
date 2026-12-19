@@ -37,6 +37,7 @@
   input, select, textarea { font-size: 16px; }
   .safe-top { padding-top: max(env(safe-area-inset-top), 12px); }
   .safe-bottom { padding-bottom: max(env(safe-area-inset-bottom), 10px); }
+  html, body { overflow-x: clip; }
   .noscrollbar::-webkit-scrollbar { display: none; }
   .noscrollbar { scrollbar-width: none; }
 
@@ -66,7 +67,7 @@
   .stamp { display: inline-block; margin-right: 4px; transform: rotate(-8deg); border: 3px double currentColor; border-radius: 6px; padding: 1px 9px; font-family: "DIN Condensed", "Avenir Next Condensed", "Roboto Condensed", "Arial Narrow", sans-serif; font-weight: 800; font-size: 21px; letter-spacing: .08em; text-transform: uppercase; opacity: .92; animation: stamp .45s cubic-bezier(.2, 1.4, .4, 1) .2s both; }
   .stamp-pos { color: #0B6236; }
   .stamp-neg { color: #C1281A; }
-  @keyframes stamp { 0% { opacity: 0; transform: rotate(-16deg) scale(2.3); } 65% { opacity: 1; transform: rotate(-8deg) scale(.94); } 100% { opacity: .92; transform: rotate(-8deg) scale(1); } }
+  @keyframes stamp { 0% { opacity: 0; transform: rotate(-16deg) scale(1.5); } 65% { opacity: 1; transform: rotate(-8deg) scale(.94); } 100% { opacity: .92; transform: rotate(-8deg) scale(1); } }
 
   .sheet-up { animation: sheetUp .22s ease-out both; }
   @keyframes sheetUp { from { transform: translateY(40px); opacity: .6; } to { transform: none; opacity: 1; } }
@@ -246,18 +247,51 @@ function demoDB() {
 }
 const isEmptyDB = d => !d.parcelas.length && !d.movs.length && !d.labores.length && !d.riegos.length && !d.cosechas.length && !d.papelera.length;
 
+let CARGA_DANADA = false;
 function loadDB() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) {
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); } catch (e) { return demoDB(); }
+  if (raw) {
+    try {
       const d = normalize(JSON.parse(raw));
       return (isEmptyDB(d) && !d.meta.seeded) ? demoDB() : d;
+    } catch (e) {
+      // Nunca reemplazar datos reales por los de ejemplo: guardar la copia dañada y usar la anterior.
+      CARGA_DANADA = true;
+      try { localStorage.setItem(KEY + '-danado-' + Date.now(), raw); } catch (e2) {}
+      try { const prev = localStorage.getItem(KEY_PREV); if (prev) return normalize(JSON.parse(prev)); } catch (e3) {}
     }
-    const v1 = localStorage.getItem(KEY_V1);
-    if (v1) { const m = migrateV1(JSON.parse(v1)); if (m) return m; }
-  } catch (e) {}
+  }
+  try { const v1 = localStorage.getItem(KEY_V1); if (v1) { const m = migrateV1(JSON.parse(v1)); if (m) return m; } } catch (e) {}
   return demoDB();
 }
+
+/* Copia espejo en IndexedDB (más duradera en iPhone) */
+const IDB_NAME = 'bitacora-agricola';
+function idbOpen() {
+  return new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('sin IndexedDB'));
+    const r = indexedDB.open(IDB_NAME, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbGet() {
+  const d = await idbOpen();
+  return new Promise((res, rej) => { const q = d.transaction('kv').objectStore('kv').get('db'); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); });
+}
+async function idbSet(v) {
+  const d = await idbOpen();
+  return new Promise((res, rej) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, 'db'); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+}
+const ENTORNO = (() => {
+  let inFrame = false; try { inFrame = window.self !== window.top; } catch (e) { inFrame = true; }
+  const standalone = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  const ios = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  return { inFrame, standalone, ios };
+})();
+const URL_APP = 'https://emiliorojasz-lab.github.io/bitacora-agricola/';
 
 /* ================= Archivos: compartir / descargar ================= */
 async function saveFile(filename, text, mime, prefer) {
@@ -1322,14 +1356,40 @@ function Respaldo({ db, backup }) {
 const COLL = { mov: 'movs', labor: 'labores', riego: 'riegos', cosecha: 'cosechas' };
 
 function App() {
+  const [hadLocal] = useState(() => { try { return !!localStorage.getItem(KEY); } catch (e) { return false; } });
   const [db, setDb] = useState(loadDB);
+  const [savedAt, setSavedAt] = useState(null);
+  const [tipSafari, setTipSafari] = useState(() => { try { return localStorage.getItem('control-agricola-tip-safari') !== 'ok'; } catch (e) { return true; } });
   const [tab, setTab] = useState('resumen');
   const [mas, setMas] = useState('parcelas');
   const [modal, setModal] = useState(null);
   const [storageOk, setStorageOk] = useState(true);
   const [dark, setDark] = useState(() => { try { return localStorage.getItem(THEME_KEY) === 'dark'; } catch (e) { return false; } });
 
-  useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(db)); setStorageOk(true); } catch (e) { setStorageOk(false); } }, [db]);
+  const listo = useRef(false);
+  useEffect(() => {
+    let ok = false;
+    try { localStorage.setItem(KEY, JSON.stringify(db)); ok = true; } catch (e) {}
+    // La copia en IndexedDB espera a la revisión inicial para no pisar datos recuperables.
+    if (listo.current) idbSet(db).then(() => setSavedAt(new Date())).catch(() => { if (ok) setSavedAt(new Date()); });
+    else if (ok) setSavedAt(new Date());
+    setStorageOk(ok);
+  }, [db]);
+  useEffect(() => {
+    try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
+    (async () => {
+      try {
+        const copia = await idbGet();
+        const soloEjemplo = x => x.parcelas.every(p => String(p.id).startsWith('demo')) && x.movs.every(m => String(m.id).startsWith('demo'));
+        if (copia && (!hadLocal || CARGA_DANADA || soloEjemplo(db)) && !soloEjemplo(normalize(copia))) {
+          const d = normalize(copia);
+          if (!isEmptyDB(d)) setDb(d);
+        }
+      } catch (e) {}
+      listo.current = true;
+      idbSet(db).catch(() => {});
+    })();
+  }, []);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     try { localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light'); } catch (e) {}
@@ -1450,6 +1510,11 @@ function App() {
           <h1 className="flex-1 min-w-0 text-[30px] leading-none font-bold truncate">{titles[tab]}</h1>
           <button onClick={() => setDark(!dark)} className={iconBtn} aria-label="Cambiar tema"><Icon n={dark ? 'Sun' : 'Moon'} size={20} /></button>
         </div>
+        <p className={'mt-2 text-xs font-bold flex items-center gap-1.5 ' + (storageOk ? 'text-green-800 dark:text-green-300' : 'text-red-700 dark:text-red-300')}>
+          <Icon n={storageOk ? 'CircleCheck' : 'CircleAlert'} size={14} stroke={2.6} />
+          {storageOk ? (savedAt ? `Guardado en este ${ENTORNO.ios ? 'iPhone' : 'equipo'} · ${savedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Guardando…') : 'No se pudo guardar en este navegador'}
+          {ENTORNO.standalone ? ' · app instalada' : ''}
+        </p>
         {showSel && (
           <div className="flex gap-2 overflow-x-auto noscrollbar mt-3 pb-1.5 -mx-4 px-4">
             <Chip active={sel === 'all'} onClick={() => setSel('all')}>General</Chip>
@@ -1459,7 +1524,14 @@ function App() {
       </header>
 
       <main className="px-4 pt-4 pb-36">
-        {!storageOk && <div className="mb-4 p-3 rounded-2xl bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 text-sm font-semibold">Este navegador no permite guardar datos. Exporta tu respaldo con frecuencia.</div>}
+        {!storageOk && <div className="mb-4 p-3 rounded-2xl bg-red-100 dark:bg-red-950 text-red-900 dark:text-red-200 text-sm font-semibold border-2 border-red-700">Este navegador no permite guardar datos (¿navegación privada?). Abre la app en Safari normal o desde el ícono de la pantalla de inicio, y exporta tu respaldo.</div>}
+        {ENTORNO.inFrame && <div className="mb-4 p-3 rounded-2xl bg-amber-100 dark:bg-amber-950 text-amber-900 dark:text-amber-200 text-sm font-semibold border-2 border-amber-600">Estás en una vista previa: aquí los datos no se guardan de forma fiable. Usa la app publicada: <a href={URL_APP} target="_blank" rel="noopener" className="underline font-extrabold">abrir Bitácora Agrícola</a> y agrégala a la pantalla de inicio.</div>}
+        {!ENTORNO.inFrame && ENTORNO.ios && !ENTORNO.standalone && tipSafari && (
+          <div className="mb-4 p-3 rounded-2xl bg-sky-100 dark:bg-sky-950 text-sky-950 dark:text-sky-100 text-sm font-semibold border-2 border-sky-700">
+            <p>Estás en Safari. Safari y el ícono de la pantalla de inicio guardan sus datos <b>por separado</b>. Captura siempre en el mismo lugar (recomendado: el ícono). Para pasar datos de uno a otro usa Más › Respaldo.</p>
+            <button onClick={() => { setTipSafari(false); try { localStorage.setItem('control-agricola-tip-safari', 'ok'); } catch (e) {} }} className="mt-2 h-11 px-4 rounded-xl bg-sky-700 text-white font-extrabold">Entendido</button>
+          </div>
+        )}
         {tab === 'resumen' && <Resumen db={db} view={view} setSel={setSel} goTab={goTab} onClearDemo={clearDemo} />}
         {tab === 'finanzas' && <Finanzas db={db} view={view} askTrash={askTrash} openNew={() => setModal({ k: 'mov' })} />}
         {tab === 'riego' && <RiegoLabores db={db} view={view} askTrash={askTrash} openRiego={() => setModal({ k: 'riego' })} openLabor={() => setModal({ k: 'labor' })} />}
