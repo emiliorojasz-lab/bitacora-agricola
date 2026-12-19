@@ -293,6 +293,60 @@ const ENTORNO = (() => {
 })();
 const URL_APP = 'https://emiliorojasz-lab.github.io/bitacora-agricola/';
 
+/* ================= Sincronización con GitHub (Gist privado) ================= */
+const SYNC_KEY = 'control-agricola-sync';
+const GIST_FILE = 'bitacora-agricola.json';
+const SYNC_COLLS = ['parcelas', 'movs', 'labores', 'riegos', 'cosechas'];
+const loadSync = () => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || null; } catch (e) { return null; } };
+const saveSync = c => { try { c ? localStorage.setItem(SYNC_KEY, JSON.stringify(c)) : localStorage.removeItem(SYNC_KEY); } catch (e) {} };
+async function gh(path, token, opts = {}) {
+  const r = await fetch('https://api.github.com' + path, { ...opts, cache: 'no-store', headers: { Accept: 'application/vnd.github+json', Authorization: 'Bearer ' + token, ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } });
+  if (!r.ok) { const e = new Error('GitHub ' + r.status); e.status = r.status; throw e; }
+  return r.status === 204 ? null : r.json();
+}
+const paquete = db => ({ app: 'BitacoraAgricola', version: 3, updatedAt: new Date().toISOString(), dispositivo: ENTORNO.ios ? 'iPhone' : 'Computadora', parcelas: db.parcelas, movs: db.movs, labores: db.labores, riegos: db.riegos, cosechas: db.cosechas, papelera: db.papelera });
+async function gistLeer(cfg) {
+  const g = await gh('/gists/' + cfg.gistId, cfg.token);
+  const f = g.files && g.files[GIST_FILE];
+  if (!f) return null;
+  let txt = f.content;
+  if (f.truncated) txt = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
+  return JSON.parse(txt);
+}
+async function gistEscribir(cfg, db) {
+  const pk = paquete(db);
+  await gh('/gists/' + cfg.gistId, cfg.token, { method: 'PATCH', body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify(pk) } } }) });
+  return pk.updatedAt;
+}
+async function gistBuscarOCrear(token, db) {
+  for (let page = 1; page <= 5; page++) {
+    const list = await gh('/gists?per_page=100&page=' + page, token);
+    const g = list.find(x => x.files && x.files[GIST_FILE]);
+    if (g) return { gistId: g.id, nuevo: false };
+    if (list.length < 100) break;
+  }
+  const pk = paquete(db);
+  const g = await gh('/gists', token, { method: 'POST', body: JSON.stringify({ description: 'Bitácora Agrícola · sincronización (no borrar)', public: false, files: { [GIST_FILE]: { content: JSON.stringify(pk) } } }) });
+  return { gistId: g.id, nuevo: true, updatedAt: pk.updatedAt };
+}
+/* Une dos copias: conserva lo capturado en ambos aparatos y respeta lo enviado a la papelera. */
+function unirDB(local, remoto) {
+  const r = normalize(remoto);
+  const papelera = [...r.papelera];
+  local.papelera.forEach(t => { if (!papelera.some(x => x.id === t.id)) papelera.push(t); });
+  const borrados = new Set();
+  papelera.forEach(t => { if (t.item && t.item.id) borrados.add(t.item.id); const ex = t.extra || {}; Object.values(ex).forEach(v => Array.isArray(v) && v.forEach(i => i && i.id && borrados.add(i.id))); });
+  const out = { ...local, papelera };
+  SYNC_COLLS.forEach(c => {
+    const m = new Map();
+    r[c].forEach(x => m.set(x.id, x));
+    local[c].forEach(x => m.set(x.id, x));
+    out[c] = [...m.values()].filter(x => !borrados.has(x.id));
+  });
+  return out;
+}
+const esEjemplo = x => x.parcelas.every(p => String(p.id).startsWith('demo')) && x.movs.every(m => String(m.id).startsWith('demo'));
+
 /* ================= Archivos: compartir / descargar ================= */
 async function saveFile(filename, text, mime, prefer) {
   const tryShare = async () => {
@@ -1308,9 +1362,19 @@ function Papelera({ db, setDb, askConfirm, restore }) {
 }
 
 /* ================= Respaldo / OneDrive ================= */
-function Respaldo({ db, backup }) {
+function Respaldo({ db, backup, sync, nube, conectar, desconectar, sincronizar }) {
   const fileRef = useRef(null);
   const [msg, setMsg] = useState('');
+  const [tok, setTok] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [smsg, setSmsg] = useState('');
+  const doConectar = async () => {
+    if (!tok.trim()) return setSmsg('Pega la clave de GitHub.');
+    setBusy(true); setSmsg('Conectando…');
+    try { const login = await conectar(tok); setTok(''); setSmsg(`Conectado como ${login}.`); }
+    catch (e) { setSmsg(e.status === 401 ? 'La clave no es válida. Revisa que la copiaste completa.' : e.status === 403 || e.status === 404 ? 'La clave no tiene permiso para Gists. Créala con el permiso “Gists: lectura y escritura”.' : 'No se pudo conectar. Revisa tu señal e intenta de nuevo.'); }
+    setBusy(false);
+  };
   const hace = db.meta.lastBackup ? daysFrom(db.meta.lastBackup.slice(0, 10)) : null;
   const onFile = async e => {
     const f = e.target.files && e.target.files[0];
@@ -1330,7 +1394,33 @@ function Respaldo({ db, backup }) {
         <p className="text-sm text-stone-700 dark:text-stone-300">Todo se guarda automáticamente en este dispositivo y funciona sin señal.</p>
         <p className="font-semibold">{db.parcelas.length} parcelas · {db.movs.length} movimientos · {db.riegos.length} riegos · {db.cosechas.length} boletas · {db.labores.length} labores</p>
         <p className={'font-bold ' + (hace === null || hace > 7 ? negTxt : posTxt)}>{db.meta.lastBackup ? `Último respaldo: ${fmtDateTime(db.meta.lastBackup)}` : 'Aún no has hecho un respaldo.'}</p>
-        {(hace === null || hace > 7) && <p className="text-sm text-stone-700 dark:text-stone-300">Te recomendamos respaldar al menos una vez por semana.</p>}
+        {!sync && (hace === null || hace > 7) && <p className="text-sm text-stone-700 dark:text-stone-300">Te recomendamos respaldar al menos una vez por semana.</p>}
+      </div>
+      <div className={cardCls + ' p-5 space-y-3'}>
+        <div className="flex items-center gap-2"><Icon n="RefreshCw" className={posTxt} /><h3 className="font-extrabold text-lg">Sincronización automática</h3></div>
+        {sync ? (
+          <>
+            <p className="font-semibold">Conectado a GitHub como <b>{sync.login}</b>. Cada cambio se sube solo y los demás aparatos lo bajan al abrir la app.</p>
+            <p className={'font-bold ' + (nube.st === 'ok' ? posTxt : negTxt)}>{nube.st === 'ok' ? `Al día${nube.at ? ' · ' + nube.at.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) : ''}` : nube.st === 'subiendo' ? 'Subiendo cambios…' : nube.st === 'conectando' ? 'Revisando la nube…' : nube.st === 'offline' ? 'Sin señal: los cambios se subirán cuando vuelva.' : (nube.msg || 'No se pudo sincronizar.')}</p>
+            <button onClick={sincronizar} className={btnPrimary}><Icon n="RefreshCw" /> Sincronizar ahora</button>
+            <button onClick={desconectar} className={btnGhost}>Desconectar este aparato</button>
+          </>
+        ) : (
+          <>
+            <p className="text-sm text-stone-700 dark:text-stone-300">Conecta tu cuenta de GitHub una vez en cada aparato (iPhone y computadora). Después todo se guarda y se baja solo, en un archivo privado de tu cuenta.</p>
+            <input type="password" value={tok} onChange={e => setTok(e.target.value)} placeholder="Pega aquí tu clave de GitHub" autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} className={inputCls} />
+            <button disabled={busy} onClick={doConectar} className={btnPrimary}><Icon n="Link" /> Conectar</button>
+            <details className="text-sm text-stone-700 dark:text-stone-300"><summary className="font-bold cursor-pointer">¿Cómo obtengo la clave?</summary>
+              <ol className="list-decimal pl-5 mt-2 space-y-1">
+                <li>Entra a <a className="underline font-bold" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com › Settings › Fine-grained tokens</a>.</li>
+                <li>Nombre: “Bitácora”. Expiración: la más larga que permita.</li>
+                <li>En Permissions › Account permissions, pon <b>Gists</b> en <b>Read and write</b>.</li>
+                <li>Toca Generate token, cópiala y pégala aquí. Usa la misma clave en cada aparato.</li>
+              </ol>
+            </details>
+          </>
+        )}
+        {smsg && <p className={'font-bold ' + posTxt}>{smsg}</p>}
       </div>
       <div className={cardCls + ' p-5 space-y-3'}>
         <div className="flex items-center gap-2"><Icon n="Cloud" className={posTxt} /><h3 className="font-extrabold text-lg">Respaldo en OneDrive</h3></div>
@@ -1367,6 +1457,81 @@ function App() {
   const [dark, setDark] = useState(() => { try { return localStorage.getItem(THEME_KEY) === 'dark'; } catch (e) { return false; } });
 
   const listo = useRef(false);
+  /* --- sincronización --- */
+  const [sync, setSyncState] = useState(loadSync);
+  const [nube, setNube] = useState({ st: loadSync() ? 'conectando' : 'off', at: null, msg: '' });
+  const dbRef = useRef(db); dbRef.current = db;
+  const syncRef = useRef(sync); syncRef.current = sync;
+  const deNube = useRef(false);
+  const timer = useRef(null);
+  const setSync = c => { saveSync(c); syncRef.current = c; setSyncState(c); };
+  const subir = async () => {
+    const c = syncRef.current; if (!c) return;
+    setNube(n => ({ ...n, st: 'subiendo' }));
+    try {
+      // Antes de escribir, revisa si otro aparato subió algo nuevo y únelo para no borrarlo.
+      const rem = await gistLeer(c);
+      if (rem && rem.updatedAt !== c.lastRemoteAt) {
+        const unido = unirDB(dbRef.current, rem);
+        dbRef.current = unido; deNube.current = true; setDb(unido);
+      }
+      const at = await gistEscribir(c, dbRef.current);
+      setSync({ ...syncRef.current, pending: false, lastRemoteAt: at });
+      setNube({ st: 'ok', at: new Date(), msg: '' });
+    } catch (e) {
+      setSync({ ...syncRef.current, pending: true });
+      setNube({ st: e.status === 401 || e.status === 403 ? 'error' : 'offline', at: null, msg: e.status === 401 ? 'La clave de GitHub ya no es válida.' : '' });
+    }
+  };
+  const bajar = async () => {
+    const c = syncRef.current; if (!c) return;
+    try {
+      const rem = await gistLeer(c);
+      if (!rem) return subir();
+      if (rem.updatedAt === c.lastRemoteAt) { if (c.pending) return subir(); setNube({ st: 'ok', at: new Date(), msg: '' }); return; }
+      if (c.pending && !esEjemplo(dbRef.current)) {
+        setDb(d => unirDB(d, rem));
+      } else {
+        deNube.current = true;
+        setDb(d => ({ ...normalize(rem), sel: d.sel, meta: d.meta }));
+        setSync({ ...syncRef.current, lastRemoteAt: rem.updatedAt, pending: false });
+      }
+      setNube({ st: 'ok', at: new Date(), msg: '' });
+    } catch (e) {
+      setNube({ st: e.status === 401 || e.status === 403 ? 'error' : 'offline', at: null, msg: e.status === 401 ? 'La clave de GitHub ya no es válida.' : '' });
+    }
+  };
+  const conectar = async token => {
+    token = token.trim();
+    const u = await gh('/user', token);
+    const local = dbRef.current;
+    const r = await gistBuscarOCrear(token, local);
+    const c = { token, gistId: r.gistId, login: u.login, pending: false, lastRemoteAt: r.updatedAt || null };
+    if (!r.nuevo) {
+      const rem = await gistLeer(c);
+      if (rem) {
+        if (esEjemplo(local) || isEmptyDB(local)) { deNube.current = true; setDb(d => ({ ...normalize(rem), sel: d.sel, meta: d.meta })); c.lastRemoteAt = rem.updatedAt; }
+        else { setSync({ ...c, pending: true }); setDb(d => unirDB(d, rem)); setNube({ st: 'subiendo', at: null, msg: '' }); return u.login; }
+      }
+    }
+    setSync(c); setNube({ st: 'ok', at: new Date(), msg: '' });
+    return u.login;
+  };
+  const desconectar = () => { setSync(null); setNube({ st: 'off', at: null, msg: '' }); };
+  useEffect(() => {
+    if (!listo.current || !syncRef.current) return;
+    if (deNube.current) { deNube.current = false; return; }
+    setSync({ ...syncRef.current, pending: true });
+    clearTimeout(timer.current);
+    timer.current = setTimeout(subir, 2500);
+  }, [db]);
+  useEffect(() => {
+    const alVolver = () => { if (document.visibilityState === 'visible') bajar(); };
+    document.addEventListener('visibilitychange', alVolver);
+    window.addEventListener('online', bajar);
+    const iv = setInterval(() => { if (document.visibilityState === 'visible') bajar(); }, 60000);
+    return () => { document.removeEventListener('visibilitychange', alVolver); window.removeEventListener('online', bajar); clearInterval(iv); };
+  }, []);
   useEffect(() => {
     let ok = false;
     try { localStorage.setItem(KEY, JSON.stringify(db)); ok = true; } catch (e) {}
@@ -1388,6 +1553,7 @@ function App() {
       } catch (e) {}
       listo.current = true;
       idbSet(db).catch(() => {});
+      if (syncRef.current) bajar();
     })();
   }, []);
   useEffect(() => {
@@ -1514,6 +1680,7 @@ function App() {
           <Icon n={storageOk ? 'CircleCheck' : 'CircleAlert'} size={14} stroke={2.6} />
           {storageOk ? (savedAt ? `Guardado en este ${ENTORNO.ios ? 'iPhone' : 'equipo'} · ${savedAt.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : 'Guardando…') : 'No se pudo guardar en este navegador'}
           {ENTORNO.standalone ? ' · app instalada' : ''}
+          {sync && <span className={nube.st === 'ok' ? '' : nube.st === 'subiendo' || nube.st === 'conectando' ? 'text-sky-700 dark:text-sky-300' : 'text-amber-700 dark:text-amber-300'}>{' · Nube: '}{nube.st === 'ok' ? 'al día' : nube.st === 'subiendo' ? 'subiendo…' : nube.st === 'conectando' ? 'revisando…' : nube.st === 'offline' ? 'pendiente (sin señal)' : 'revisar conexión'}</span>}
         </p>
         {showSel && (
           <div className="flex gap-2 overflow-x-auto noscrollbar mt-3 pb-1.5 -mx-4 px-4">
@@ -1541,7 +1708,7 @@ function App() {
             <Seg value={mas} onChange={setMas} options={[['parcelas', 'Parcelas', 'Sprout'], ['papelera', `Papelera${db.papelera.length ? ' (' + db.papelera.length + ')' : ''}`, 'Trash2'], ['respaldo', 'Respaldo', 'Cloud']]} />
             {mas === 'parcelas' && <Parcelas db={db} setSel={setSel} goTab={goTab} openEdit={p => setModal({ k: 'parcela', p })} askTrashParcela={askTrashParcela} />}
             {mas === 'papelera' && <Papelera db={db} setDb={setDb} askConfirm={askConfirm} restore={restore} />}
-            {mas === 'respaldo' && <Respaldo db={db} backup={backup} />}
+            {mas === 'respaldo' && <Respaldo db={db} backup={backup} sync={sync} nube={nube} conectar={conectar} desconectar={desconectar} sincronizar={() => (syncRef.current && syncRef.current.pending) ? subir() : bajar()} />}
           </div>
         )}
       </main>
