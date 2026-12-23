@@ -861,6 +861,11 @@ function RiegoSheet({ db, defaultParcela, onClose, onSave }) {
   const [numero, setNumero] = useState(nextRiego(db, parcelaId));
   const [fecha, setFecha] = useState(todayStr());
   const [fechaFin, setFechaFin] = useState('');
+  const autoHoras = (ini, fin) => {
+    if (!ini || !fin) return;
+    const dias = Math.round((new Date(fin + 'T00:00:00') - new Date(ini + 'T00:00:00')) / 86400000);
+    if (dias > 0) setHoras(String(dias * 24));
+  };
   const [fuente, setFuente] = useState(FUENTES[0]);
   const [horas, setHoras] = useState('');
   const [gasto, setGasto] = useState('');
@@ -901,10 +906,10 @@ function RiegoSheet({ db, defaultParcela, onClose, onSave }) {
           </select>
         </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Fecha de inicio"><input type="date" className={inputCls} value={fecha} onChange={e => setFecha(e.target.value)} /></Field>
+          <Field label="Fecha de inicio"><input type="date" className={inputCls} value={fecha} onChange={e => { setFecha(e.target.value); autoHoras(e.target.value, fechaFin); }} /></Field>
           <Field label="Horas de riego"><input className={inputCls} inputMode="decimal" placeholder="Ej. 12" value={horas} onChange={e => setHoras(e.target.value)} /></Field>
         </div>
-        <Field label="Fecha de terminación (opcional)"><input type="date" className={inputCls} value={fechaFin} min={fecha} onChange={e => setFechaFin(e.target.value)} /></Field>
+        <Field label="Fecha de terminación (opcional · calcula las horas: días × 24)"><input type="date" className={inputCls} value={fechaFin} min={fecha} onChange={e => { setFechaFin(e.target.value); autoHoras(fecha, e.target.value); }} /></Field>
         <Field label="Fuente de agua">
           <select className={inputCls} value={fuente} onChange={e => setFuente(e.target.value)}>
             {FUENTES.map(n => <option key={n}>{n}</option>)}
